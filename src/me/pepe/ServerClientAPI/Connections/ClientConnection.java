@@ -62,6 +62,8 @@ import me.pepe.ServerClientAPI.GlobalPackets.File.PacketFileSentRequest;
 import me.pepe.ServerClientAPI.GlobalPackets.VoiceChat.PacketVoiceChatReceive;
 import me.pepe.ServerClientAPI.GlobalPackets.VoiceChat.PacketVoiceChatSend;
 import me.pepe.ServerClientAPI.Utils.AwaitAnswerCallback;
+import me.pepe.ServerClientAPI.Exceptions.PacketSizeException;
+import me.pepe.ServerClientAPI.GlobalPackets.PacketGlobalSizeRejected;
 import me.pepe.ServerClientAPI.Utils.PacketSentCallback;
 import me.pepe.ServerClientAPI.Utils.PacketUtilities;
 import me.pepe.ServerClientAPI.Utils.Utils;
@@ -308,7 +310,16 @@ public abstract class ClientConnection implements AutoCloseable {
         byte[] payload = null;
         try {
             if (packetManager.getPacketID(packet.getClass()) == 0) rejection = new IOException("El paquete no está registrado");
-            else payload = packet.deserialize(new ByteArrayOutputStream()).toByteArray();
+            else {
+                payload = packet.deserialize(new ByteArrayOutputStream()).toByteArray();
+                ByteArrayOutputStream header = new ByteArrayOutputStream();
+                writePacketHeader(packet, header);
+                long size = header.size() + payload.length + 8L;
+                long limit = Math.min(maxPacketSizeSend, MAX_FRAME_BYTES + 8L);
+                if (size > limit) {
+                    rejection = new PacketSizeException(packetManager.getPacketID(packet.getClass()), size, limit, false);
+                }
+            }
         } catch (Exception failure) { rejection = failure; }
         synchronized (sendLock) {
             if (queueEntries.containsKey(packet)) return;
@@ -381,16 +392,14 @@ public abstract class ClientConnection implements AutoCloseable {
 				return false;
 			}
 			ByteArrayOutputStream output = new ByteArrayOutputStream();
-			PacketUtilities.writeInteger(packetID, output);
-			PacketUtilities.writeInteger(packet.getPacketToClientType(), output);
-			PacketUtilities.writeLong(System.currentTimeMillis(), output);
-			PacketUtilities.writeInteger(packet.hasAwaitAnswerCallback() ? packet.getAwaitAnswerCallback().getID() : packet.getPendentingAnswer(), output);
+            writePacketHeader(packet, output);
 			QueueEntry queued;
             synchronized (sendLock) { queued = queueEntries.get(packet); if(queued!=null) queued.writeStarted=System.nanoTime(); }
             byte[] payload = queued == null ? packet.deserialize(new ByteArrayOutputStream()).toByteArray() : queued.payload;
             output.write(payload,0,payload.length);
 			if ((long) output.size() + 8 > maxPacketSizeSend || output.size() > MAX_FRAME_BYTES) {
-				failPacket(packet, new IOException("El paquete supera el límite de envío de " + maxPacketSizeSend + " bytes"));
+                long limit = Math.min(maxPacketSizeSend, MAX_FRAME_BYTES + 8L);
+                failPacket(packet, new PacketSizeException(packetID, output.size() + 8L, limit, false));
 				return false;
 			}
 			ByteArrayOutputStream size = new ByteArrayOutputStream();
@@ -430,6 +439,12 @@ public abstract class ClientConnection implements AutoCloseable {
 			return false;
 		}
 	}
+    private void writePacketHeader(Packet packet, ByteArrayOutputStream output) throws WritePacketException {
+        PacketUtilities.writeInteger(packetManager.getPacketID(packet.getClass()), output);
+        PacketUtilities.writeInteger(packet.getPacketToClientType(), output);
+        PacketUtilities.writeLong(System.currentTimeMillis(), output);
+        PacketUtilities.writeInteger(packet.hasAwaitAnswerCallback() ? packet.getAwaitAnswerCallback().getID() : packet.getPendentingAnswer(), output);
+    }
 	private void writeFully(final AsynchronousSocketChannel channel, final ByteBuffer buffer,
 			final CompletionHandler<Integer, AsynchronousSocketChannel> callback) {
 		if (channel != connection || disconnected) {
@@ -479,6 +494,20 @@ public abstract class ClientConnection implements AutoCloseable {
 				sendingPacket = null;
 			}
 		}
+        if (exception instanceof PacketSizeException && !(packet instanceof PacketGlobalSizeRejected)) {
+            final PacketSizeException sizeFailure = (PacketSizeException) exception;
+            executeCallback(new Runnable() {
+                @Override
+                public void run() {
+                    onPacketSizeError(sizeFailure);
+                }
+            });
+            if (packet.hasPendentingAnswer() && !packet.hasAwaitAnswerCallback() && isConnected() && !disconnectRequested.get()) {
+                PacketGlobalSizeRejected rejection = new PacketGlobalSizeRejected(sizeFailure.getPacketID(), sizeFailure.getActualBytes(), sizeFailure.getLimitBytes());
+                rejection.setPendentingAnswer(packet.getPendentingAnswer());
+                sendPacket(rejection);
+            }
+        }
 		try {
 			if (packet.hasAwaitAnswerCallback()) {
 				AwaitAnswerCallback callback = packet.getAwaitAnswerCallback();
@@ -640,6 +669,24 @@ public abstract class ClientConnection implements AutoCloseable {
 				packet.setCurrent(current);
 				downPing = System.currentTimeMillis() - packet.getCurrent();
 				AwaitAnswerCallback awaitAnswerCallback = awaitAnswers.get(awaitAnswer);
+                if (packet instanceof PacketGlobalSizeRejected) {
+                    if (awaitAnswer != 0 && awaitAnswerCallback != null && awaitAnswers.remove(awaitAnswer, awaitAnswerCallback)) {
+                        PacketGlobalSizeRejected rejection = (PacketGlobalSizeRejected) packet;
+                        final PacketSizeException failure = new PacketSizeException(rejection.getRejectedPacketID(), rejection.getActualBytes(), rejection.getLimitBytes(), true);
+                        executeCallback(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    onPacketSizeError(failure);
+                                } finally {
+                                    awaitAnswerCallback.fail(failure);
+                                }
+                            }
+                        });
+                        sendNextPacket();
+                    }
+                    return;
+                }
 				if (awaitAnswer != 0 && awaitAnswerCallback != null && awaitAnswerCallback.isCorrectPacket(packet)
 						&& awaitAnswers.remove(awaitAnswer, awaitAnswerCallback)) {
 					final Packet response = packet;
@@ -1479,6 +1526,9 @@ public abstract class ClientConnection implements AutoCloseable {
         });
     }
 
+    public void onPacketSizeError(PacketSizeException failure) {
+        log(failure.getMessage());
+    }
     public void onCallbackError(Exception failure) { log("Error en callback: " + failure.getClass().getSimpleName()); }
     private void reportCallbackFailure(Exception failure) {
         try { onCallbackError(failure); }

@@ -4,6 +4,7 @@ import java.io.ByteArrayInputStream;
 import java.util.HashMap;
 
 import me.pepe.ServerClientAPI.Exceptions.ReadPacketException;
+import me.pepe.ServerClientAPI.GlobalPackets.PacketGlobalSizeRejected;
 import me.pepe.ServerClientAPI.Utils.Message.MessageFragmentPacket;
 import me.pepe.ServerClientAPI.Utils.Message.MessageFragmentAckPacket;
 import me.pepe.ServerClientAPI.GlobalPackets.PacketGlobalAskNewConnection;
@@ -71,7 +72,7 @@ public class ServerClientAPI {
 		addPacket(new PacketVoiceChannelClosed());
 		addPacket(new PacketVoiceChatReceive());
 		addPacket(new PacketVoiceChatSend());
-		
+
 		// OBJECT PACKETS
 		addPacket(new PacketObjectBoolean());
 		addPacket(new PacketObjectString());
@@ -81,5 +82,7 @@ public class ServerClientAPI {
         // Mensajes fragmentados disponibles para todos los consumidores de la biblioteca.
         addPacket(new MessageFragmentPacket());
         addPacket(new MessageFragmentAckPacket());
+        packets.put(PacketGlobalSizeRejected.PACKET_ID, new PacketGlobalSizeRejected());
+        packetClassID.put(PacketGlobalSizeRejected.class, PacketGlobalSizeRejected.PACKET_ID);
 	}
 }
